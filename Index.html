@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Efek Tangan</title>
+<style>
+  :root { --bg:#0a0a12; --fg:#f4f4fb; --pink:#ff3d8b; --cyan:#27f0ff; }
+  * { box-sizing:border-box; margin:0; }
+  html, body { height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; overflow:hidden; }
+  video, canvas { position:fixed; inset:0; width:100%; height:100%; object-fit:cover; }
+  video { transform:scaleX(-1); }
+  video.back { transform:none; }
+  #hud { position:fixed; left:0; right:0; bottom:0; padding:12px 16px calc(12px + env(safe-area-inset-bottom,0px)); display:flex; gap:10px; align-items:center; justify-content:space-between; background:linear-gradient(transparent, rgba(0,0,0,.7)); }
+  #status { font-size:16px; min-height:24px; }
+  button { font:inherit; border:0; border-radius:999px; padding:10px 16px; background:var(--pink); color:#fff; }
+  button.alt { background:rgba(255,255,255,.18); }
+  #intro { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px; padding:24px; text-align:center; background:var(--bg); }
+  #intro h1 { font-size:28px; }
+  #intro ul { list-style:none; padding:0; line-height:2; font-size:18px; }
+  #intro p { opacity:.7; font-size:14px; max-width:32ch; }
+  #start { font-size:18px; padding:14px 28px; }
+</style>
+</head>
+<body>
+<video id="v" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="hud" hidden><span id="status">Tunjukkan tanganmu</span><button class="alt" id="flip">Balik kamera</button></div>
+<div id="intro">
+  <h1>Efek Tangan</h1>
+  <ul>
+    <li>👎 Jempol ke bawah: hujan</li>
+    <li>🫶 Tangan love: hati melayang</li>
+    <li>🤘 Jari metal: laser dugem</li>
+  </ul>
+  <button id="start">Mulai kamera</button>
+  <p id="msg">Kamera dipakai di HP kamu saja, video tidak dikirim ke mana pun.</p>
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const video = $("v"), canvas = $("c"), ctx = canvas.getContext("2d");
+const statusEl = $("status");
+let landmarker, facing = "user", stream, running = false;
+
+function resize() { canvas.width = innerWidth; canvas.height = innerHeight; }
+addEventListener("resize", resize); resize();
+
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+  video.srcObject = stream;
+  video.classList.toggle("back", facing !== "user");
+  await video.play();
+}
+
+async function init() {
+  $("msg").textContent = "Memuat model, tunggu sebentar...";
+  const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const opts = d => ({ baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: d }, runningMode: "VIDEO", numHands: 2 });
+  try { landmarker = await HandLandmarker.createFromOptions(fs, opts("GPU")); }
+  catch { landmarker = await HandLandmarker.createFromOptions(fs, opts("CPU")); }
+  await startCamera();
+  $("intro").hidden = true; $("hud").hidden = false;
+  running = true; loop();
+}
+
+$("start").onclick = () => init().catch(e => {
+  $("msg").textContent = "Gagal: " + e.message + ". Pastikan izin kamera aktif dan halaman dibuka lewat https.";
+});
+$("flip").onclick = () => { facing = facing === "user" ? "environment" : "user"; startCamera(); };
+
+// ---------- Deteksi gestur ----------
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function toPx(lm) { return lm.map(p => ({ x: p.x * video.videoWidth, y: p.y * video.videoHeight })); }
+
+function analyze(lm) {
+  const p = toPx(lm), w = p[0], palm = dist(w, p[9]);
+  const ext = (tip, pip) => dist(p[tip], w) > dist(p[pip], w) * 1.1;
+  const f = { i: ext(8, 6), m: ext(12, 10), r: ext(16, 14), k: ext(20, 18) };
+  const thumbOut = dist(p[4], p[5]) > palm * 0.9;
+  const thumbIn = Math.min(dist(p[4], p[5]), dist(p[4], p[9])) < palm * 0.8;
+  const thumbDown = thumbOut && !f.i && !f.m && !f.r && !f.k && (p[4].y - w.y) > palm * 0.5;
+  const metal = f.i && f.k && !f.m && !f.r && thumbIn;
+  const fingerHeart = !f.m && !f.r && !f.k && dist(p[4], p[8]) < palm * 0.35;
+  return { p, palm, thumbDown, metal, fingerHeart };
+}
+
+function detect(res) {
+  const hands = (res.landmarks || []).map(analyze);
+  if (!hands.length) return null;
+  if (hands.length === 2) {
+    const [a, b] = hands, s = Math.max(a.palm, b.palm);
+    if (dist(a.p[8], b.p[8]) < s * 0.9 && dist(a.p[4], b.p[4]) < s * 0.9) return "love";
+  }
+  if (hands.some(h => h.thumbDown)) return "rain";
+  if (hands.some(h => h.metal)) return "laser";
+  if (hands.some(h => h.fingerHeart)) return "love";
+  return null;
+}
+
+// ---------- Efek ----------
+const level = { rain: 0, love: 0, laser: 0 };
+const drops = [], hearts = [];
+let current = null, candidate = null, count = 0;
+const labels = { rain: "👎 Hujan", love: "🫶 Love", laser: "🤘 Laser dugem" };
+
+function drawRain(a, t) {
+  ctx.fillStyle = `rgba(10,25,60,${0.45 * a})`; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  for (let i = 0; i < 12 * a; i++) drops.push({ x: Math.random() * canvas.width, y: -20, v: 18 + Math.random() * 14, l: 18 + Math.random() * 22 });
+  ctx.strokeStyle = `rgba(170,210,255,${0.8 * a})`; ctx.lineWidth = 2; ctx.beginPath();
+  for (let i = drops.length - 1; i >= 0; i--) {
+    const d = drops[i]; ctx.moveTo(d.x, d.y); ctx.lineTo(d.x - 3, d.y + d.l); d.y += d.v;
+    if (d.y > canvas.height + 30) drops.splice(i, 1);
+  }
+  ctx.stroke();
+}
+
+function drawLove(a, t) {
+  if (Math.random() < 0.5 * a) hearts.push({ x: Math.random() * canvas.width, y: canvas.height + 30, v: 2 + Math.random() * 3, s: 24 + Math.random() * 40, ph: Math.random() * 6 });
+  for (let i = hearts.length - 1; i >= 0; i--) {
+    const h = hearts[i]; h.y -= h.v;
+    ctx.globalAlpha = Math.min(1, a + 0.2) * Math.max(0, h.y / canvas.height + 0.2);
+    ctx.font = `${h.s}px sans-serif`; ctx.fillText(i % 3 ? "❤️" : "💖", h.x + Math.sin(t / 400 + h.ph) * 25, h.y);
+    if (h.y < -40) hearts.splice(i, 1);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawLaser(a, t) {
+  ctx.fillStyle = `rgba(20,0,40,${0.5 * a})`; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.globalCompositeOperation = "lighter"; ctx.lineWidth = 4; ctx.lineCap = "round";
+  const W = canvas.width, H = canvas.height, srcs = [[W * 0.15, H], [W * 0.5, H], [W * 0.85, H], [0, H * 0.4], [W, H * 0.4]];
+  srcs.forEach(([x, y], i) => {
+    for (let k = 0; k < 3; k++) {
+      const ang = -Math.PI / 2 + Math.sin(t / 500 + i * 1.3 + k * 0.7) * 1.1;
+      ctx.strokeStyle = `hsla(${(t / 8 + i * 70 + k * 40) % 360},100%,60%,${a})`;
+      ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = 18;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.cos(ang) * H * 1.6, y + Math.sin(ang) * H * 1.6); ctx.stroke();
+    }
+  });
+  ctx.shadowBlur = 0; ctx.globalCompositeOperation = "source-over";
+}
+
+function render(t) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  for (const k in level) level[k] += ((current === k ? 1 : 0) - level[k]) * 0.12;
+  if (level.rain > 0.02 || drops.length) drawRain(level.rain, t);
+  if (level.laser > 0.02) drawLaser(level.laser, t);
+  if (level.love > 0.02 || hearts.length) drawLove(level.love, t);
+}
+
+let last = -1;
+function loop() {
+  if (!running) return;
+  const t = performance.now();
+  if (video.readyState >= 2 && video.currentTime !== last) {
+    last = video.currentTime;
+    const g = detect(landmarker.detectForVideo(video, t));
+    if (g === candidate) count++; else { candidate = g; count = 1; }
+    if (count >= 3 && g !== current) { current = g; statusEl.textContent = g ? labels[g] : "Tunjukkan tanganmu"; }
+  }
+  render(t);
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
